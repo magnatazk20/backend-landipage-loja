@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import express, { Request, Response, NextFunction } from 'express'
 import cors from 'cors'
+import crypto from 'crypto'
 import mysql2, { RowDataPacket, ResultSetHeader } from 'mysql2/promise'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
@@ -11,6 +12,12 @@ import jwt from 'jsonwebtoken'
 const PORT       = Number(process.env.PORT ?? 4000)
 const JWT_SECRET = process.env.JWT_SECRET ?? 'changeme'
 const CORS_ORIGINS = (process.env.CORS_ORIGINS ?? '*').split(',').map(s => s.trim())
+
+/* ── Lumopay (mesma chave usada na plataforma principal) ─ */
+const LUMO_API_KEY       = process.env.LUMO_API_KEY       ?? 'pk_69aa7a3d1a07dffe750eb533c92fabbe87974479ed791fb7ead328a56e67143d'
+const LUMO_WEBHOOK_SECRET = process.env.LUMO_WEBHOOK_SECRET ?? 'sk_8910b90244b35ab56342bc3c019e569bb59abb9a90a7f69ad1dd59ce59ebd1065dc6240536d0a7b2e69496f8bac1dcdb739d22767183e2421b590f1fbfb77e39'
+/* URL pública deste servidor — usada como callbackUrl para a Lumopay */
+const PUBLIC_URL = (process.env.PUBLIC_URL ?? 'https://api-loja.pgl-m.com').replace(/\/$/, '')
 
 /* ═══════════════════════════════════════════════════════════
    DATABASE
@@ -48,6 +55,27 @@ async function bootstrapDatabase() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `)
   console.log('[db] shop_balance_transactions ready')
+
+  /* tabela de depósitos PIX da loja */
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS shop_deposits (
+      id                      BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      user_id                 INT UNSIGNED    NOT NULL,
+      provider_transaction_id VARCHAR(200)    NULL,
+      amount                  DECIMAL(12,2)   NOT NULL,
+      status                  VARCHAR(50)     NOT NULL DEFAULT 'pending',
+      pix_code                TEXT            NULL,
+      qr_image                TEXT            NULL,
+      provider_payload        LONGTEXT        NULL,
+      paid_at                 DATETIME        NULL,
+      created_at              DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at              DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_user    (user_id),
+      INDEX idx_tx      (provider_transaction_id),
+      INDEX idx_status  (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `)
+  console.log('[db] shop_deposits ready')
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -416,6 +444,267 @@ app.patch('/api/admin/shop/giftcards/:id/usado', adminMiddleware, async (req: Re
   const id = Number(req.params.id)
   await pool.query('UPDATE gift_cards SET status = "usado" WHERE id = ?', [id])
   res.json({ ok: true })
+})
+
+/* ═══════════════════════════════════════════════════════════
+   DEPÓSITO PIX — loja (credita shop_balance)
+═══════════════════════════════════════════════════════════ */
+
+/* POST /api/shop/deposit
+   Body: { userId: number, amount: number }
+   Cria cobrança PIX na Lumopay e salva em shop_deposits.
+   Quando o webhook confirmar o pagamento, o shop_balance é creditado.
+*/
+app.post('/api/shop/deposit', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+  const userId = (req as any).userId as number
+  const { amount } = req.body as { amount?: number }
+
+  const parsedAmount = Number(amount)
+
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+    res.status(400).json({ error: 'Valor de depósito inválido.' })
+    return
+  }
+  if (parsedAmount > 5000) {
+    res.status(400).json({ error: 'Valor máximo por depósito: R$ 5.000,00.' })
+    return
+  }
+
+  try {
+    /* busca dados do usuário para a Lumopay */
+    const [userRows] = await pool.query<RowDataPacket[]>(
+      'SELECT id, name, phone FROM users WHERE id = ?',
+      [userId]
+    )
+    if (!userRows.length) {
+      res.status(404).json({ error: 'Usuário não encontrado.' })
+      return
+    }
+    const user = userRows[0] as { id: number; name: string; phone: string }
+
+    /* monta payload Lumopay (mesma estrutura da plataforma principal) */
+    const payload = {
+      amount:               Math.round(parsedAmount),   /* inteiro = reais */
+      customerEmail:        `user${user.id}@loja.pgl-m.com`,
+      customerName:         user.name,
+      customerDocument:     '11615845445',
+      customerDocumentType: 'cpf',
+      customerPhone:        (user.phone || '').replace(/\D/g, '') || '11999998888',
+      description:          `Depósito loja PGLM - usuário #${user.id}`,
+      callbackUrl:          `${PUBLIC_URL}/api/shop/deposit/webhook`,
+      metadata: {
+        userId:  user.id,
+        source:  'loja',
+      },
+    }
+
+    const lumoResponse = await fetch('https://api.lumopayment.com/api/payments/transactions', {
+      method:  'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key':    LUMO_API_KEY,
+      },
+      body: JSON.stringify(payload),
+    })
+
+    const lumoData = await lumoResponse.json() as any
+
+    if (!lumoResponse.ok || !lumoData?.success) {
+      res.status(502).json({
+        error:    'Falha ao criar cobrança PIX.',
+        provider: lumoData,
+      })
+      return
+    }
+
+    /* extrai dados relevantes */
+    const transactionId =
+      lumoData?.data?.id ??
+      lumoData?.data?.transaction_id ??
+      lumoData?.data?.payment_data?.transaction_id ??
+      null
+
+    const qrCode =
+      lumoData?.data?.payment_data?.qr_code ??
+      lumoData?.data?.payment_data?.pix_code ??
+      ''
+
+    const qrImage =
+      lumoData?.data?.payment_data?.qr_code_image ??
+      lumoData?.data?.payment_data?.qr_code_base64 ??
+      ''
+
+    const providerStatus = String(lumoData?.data?.status ?? lumoData?.status ?? 'pending')
+
+    /* salva na tabela shop_deposits */
+    const [insertResult] = await pool.query<ResultSetHeader>(
+      `INSERT INTO shop_deposits
+       (user_id, provider_transaction_id, amount, status, pix_code, qr_image, provider_payload)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        userId,
+        transactionId ? String(transactionId) : null,
+        parsedAmount,
+        providerStatus,
+        qrCode   || null,
+        qrImage  || null,
+        JSON.stringify(lumoData),
+      ]
+    )
+
+    res.json({
+      ok:            true,
+      message:       'Cobrança PIX criada. Após confirmação o saldo será creditado automaticamente.',
+      depositId:     insertResult.insertId,
+      transactionId,
+      amount:        parsedAmount,
+      qrCode,
+      provider:      lumoData,
+    })
+
+  } catch (err) {
+    console.error('[shop-deposit-create]', err)
+    res.status(500).json({ error: 'Erro interno ao criar cobrança.' })
+  }
+})
+
+/* POST /api/shop/deposit/webhook
+   Chamado pela Lumopay quando o pagamento é confirmado.
+   Valida assinatura HMAC, credita shop_balance, registra em shop_balance_transactions.
+*/
+app.post('/api/shop/deposit/webhook', express.raw({ type: '*/*' }), async (req: Request, res: Response): Promise<void> => {
+  try {
+    /* ── validação da assinatura ──────────────────────────── */
+    const signatureHeader = req.headers['x-signature']
+    const signature = Array.isArray(signatureHeader) ? signatureHeader[0] : (signatureHeader ?? '')
+
+    const rawBody: Buffer = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? ''))
+
+    const calculated = crypto
+      .createHmac('sha256', LUMO_WEBHOOK_SECRET)
+      .update(rawBody)
+      .digest('hex')
+
+    if (
+      !signature ||
+      signature.length !== calculated.length ||
+      !crypto.timingSafeEqual(Buffer.from(calculated), Buffer.from(String(signature)))
+    ) {
+      console.warn('[shop-deposit-webhook] assinatura inválida')
+      res.status(401).send('Assinatura inválida')
+      return
+    }
+
+    /* ── parseia payload ──────────────────────────────────── */
+    const data = JSON.parse(rawBody.toString('utf8')) as any
+
+    const status = String(data?.status ?? '').toLowerCase()
+    const isPaid = status === 'paid' || status === 'payment.paid'
+
+    const providerTxId =
+      data?.id ??
+      data?.transaction_id ??
+      data?.data?.id ??
+      data?.data?.transaction_id ??
+      data?.payment_data?.transaction_id ??
+      data?.data?.payment_data?.transaction_id ??
+      null
+
+    if (!providerTxId) {
+      console.warn('[shop-deposit-webhook] sem transaction_id no payload')
+      res.status(200).send('ok')
+      return
+    }
+
+    /* ── busca depósito correspondente ───────────────────── */
+    const [depositRows] = await pool.query<RowDataPacket[]>(
+      'SELECT id, status, user_id, amount FROM shop_deposits WHERE provider_transaction_id = ? LIMIT 1',
+      [String(providerTxId)]
+    )
+
+    if (!depositRows.length) {
+      console.warn('[shop-deposit-webhook] depósito não encontrado para tx:', providerTxId)
+      res.status(200).send('ok')
+      return
+    }
+
+    const deposit = depositRows[0] as { id: number; status: string; user_id: number; amount: number }
+
+    /* ── atualiza status do depósito ─────────────────────── */
+    await pool.query(
+      `UPDATE shop_deposits
+       SET status = ?, provider_payload = ?,
+           paid_at = CASE WHEN ? = 1 AND paid_at IS NULL THEN NOW() ELSE paid_at END,
+           updated_at = NOW()
+       WHERE id = ?`,
+      [status, JSON.stringify(data), isPaid ? 1 : 0, deposit.id]
+    )
+
+    /* ── credita shop_balance (apenas uma vez) ───────────── */
+    const wasAlreadyPaid = deposit.status === 'paid' || deposit.status === 'payment.paid'
+    if (isPaid && !wasAlreadyPaid) {
+      const depositAmount = Number(deposit.amount)
+
+      const conn = await pool.getConnection()
+      try {
+        await conn.beginTransaction()
+
+        /* credita shop_balance */
+        await conn.query(
+          'UPDATE users SET shop_balance = shop_balance + ? WHERE id = ?',
+          [depositAmount, deposit.user_id]
+        )
+
+        /* registra na tabela de transações da loja */
+        await conn.query(
+          `INSERT INTO shop_balance_transactions
+           (user_id, type, amount, description, created_by)
+           VALUES (?, 'credit', ?, ?, NULL)`,
+          [
+            deposit.user_id,
+            depositAmount,
+            `Depósito PIX confirmado — ID ${deposit.id}`,
+          ]
+        )
+
+        await conn.commit()
+        console.log(`[shop-deposit-webhook] shop_balance +${depositAmount} para user #${deposit.user_id}`)
+      } catch (txErr) {
+        await conn.rollback()
+        console.error('[shop-deposit-webhook] erro ao creditar saldo:', txErr)
+        res.status(500).send('Erro ao creditar saldo')
+        return
+      } finally {
+        conn.release()
+      }
+    }
+
+    res.status(200).send('ok')
+
+  } catch (err) {
+    console.error('[shop-deposit-webhook]', err)
+    res.status(500).send('Erro interno')
+  }
+})
+
+/* GET /api/shop/deposit/history — histórico de depósitos do usuário */
+app.get('/api/shop/deposit/history', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+  const userId = (req as any).userId as number
+  const limit  = Math.min(Number(req.query.limit ?? 30), 100)
+
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT id, amount, status, pix_code IS NOT NULL AS hasPix,
+            paid_at AS paidAt, created_at AS createdAt
+     FROM shop_deposits
+     WHERE user_id = ?
+     ORDER BY created_at DESC
+     LIMIT ?`,
+    [userId, limit]
+  )
+
+  res.json({ ok: true, deposits: rows })
 })
 
 /* ═══════════════════════════════════════════════════════════
